@@ -10,6 +10,7 @@ from custom_components.scent_assistant.const import DOMAIN, DeviceType
 from custom_components.scent_assistant.diagnostics import async_get_config_entry_diagnostics
 
 from helpers import make_entry, setup
+from tests.test_scentech_pro import LOW_TO_MIDDLE, MIDDLE_TO_LOW, report
 
 
 def service_info(name, address, service_uuids=(), manufacturer_data=None):
@@ -45,6 +46,38 @@ async def test_cy_power_and_program_reach_the_switches(hass: HomeAssistant):
     feed("4D01FF")
     await hass.async_block_till_done()
     assert hass.states.get("switch.test_scent_marketing_ak_power").state == "on"
+
+
+async def test_scentech_pro_intensity_through_home_assistant(hass: HomeAssistant):
+    entry = await setup(hass, make_entry(DeviceType.SCENT_MARKETING_GW, 65, name="Scentech Pro"))
+    device = hass.data[DOMAIN][entry.entry_id]
+    sent = []
+    answers = iter((MIDDLE_TO_LOW[-1], *LOW_TO_MIDDLE, LOW_TO_MIDDLE[-1]))
+
+    def feed(frame, nonce):
+        for chunk in device._protocol.chunk_for_transport(report(frame), nonce=nonce):
+            device._on_ble_notification(0, bytearray(chunk))
+
+    async def connect():
+        return True
+
+    async def send(frame):
+        sent.append(frame)
+        feed(next(answers), len(sent))
+        return True
+
+    device._ble_connect = connect
+    device._send_ble_frame = send
+    feed(MIDDLE_TO_LOW[-1], nonce=0)
+    await hass.async_block_till_done()
+    entity_id = "select.scentech_pro_intensity"
+    assert hass.states.get(entity_id).state == "Low"
+    assert hass.states.get("time.scentech_pro_start_time") is None
+    await hass.services.async_call(
+        "select", "select_option", {"entity_id": entity_id, "option": "Middle"}, blocking=True,
+    )
+    assert hass.states.get(entity_id).state == "Middle"
+    assert sent == [b"\x00", *LOW_TO_MIDDLE, b"\x00"]
 
 
 async def test_aroma_link_cycle_runs_on_the_event_loop(hass: HomeAssistant):

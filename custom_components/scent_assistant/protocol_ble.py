@@ -47,7 +47,7 @@ from .const import (
     SM_GW_DP_POWER, SM_GW_DP_FAN, SM_GW_DP_LOCK, SM_GW_DP_MODE_TASKS,
     SM_GW_DP_VERSION, SM_GW_DP_NAME, SM_GW_DP_OIL, SM_GW_DP_LIGHT,
     SM_GW_DP_BATTERY, SM_GW_DP_PASSWORD, SM_GW_DP_FIXED_GEAR,
-    SM_GW_DP_CUSTOMIZE_GEAR, SM_GW_DP_REMARK,
+    SM_GW_DP_CUSTOMIZE_GEAR, SM_GW_DP_REMARK, SM_GW_DP_MULTI_NOZZLE,
     SM_GW_PASSWORD_MARKER, SM_GW_PASSWORD_OK_BYTE,
     SM_GW_INIT_PACKET, SM_GW_HEARTBEAT_HEX, SM_GW_XOR_DICT,
     SM_GW_TASK_LEN, SM_GW_GRADE_CUSTOM, SM_GW_TASK_TRAILER,
@@ -2702,6 +2702,101 @@ class ScentMarketingGwProtocol(BleProtocol):
         return payload_start + length
 
 
+SCENTECH_PRO_LEVELS = {"Low": 1, "Middle": 2}
+
+
+@dataclass(frozen=True)
+class ScentechProSchedule:
+    """The two-task DP 23 layout observed on the Scentech Pro."""
+
+    header: bytes
+    tasks: tuple[bytes, bytes]
+    trailer: bytes
+
+    @classmethod
+    def parse(cls, payload: bytes) -> ScentechProSchedule | None:
+        # Two six-byte tasks: flags, start hour/minute, end hour/minute, grade.
+        if len(payload) != 22 or payload[:4] != b"\x01\x01\x00\x02":
+            return None
+        first, second = payload[4:10], payload[10:16]
+        for task in (first, second):
+            _, start_hour, start_minute, end_hour, end_minute, _ = task
+            if max(start_hour, end_hour) > 23 or max(start_minute, end_minute) > 59:
+                return None
+        return cls(payload[:4], (first, second), payload[16:])
+
+    @property
+    def level(self) -> int | None:
+        first, second = self.tasks
+        return first[-1] if first[-1] == second[-1] else None
+
+    def with_level(self, level: int) -> tuple[ScentechProSchedule, ScentechProSchedule]:
+        first, second = self.tasks
+        new_first = first[:-1] + bytes([level])
+        new_second = second[:-1] + bytes([level])
+        # The app puts the updated second task first in the transition,
+        # then restores the reported order with both grades updated.
+        return (
+            replace(self, tasks=(new_second, first)),
+            replace(self, tasks=(new_first, new_second)),
+        )
+
+
+class ScentechProProtocol(ScentMarketingGwProtocol):
+    """Plain GW variant using DP 23 for intensity and schedule storage."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._notify_nonce: int | None = None
+
+    def build_query(self) -> bytes:
+        # The Scentech app sends a single zero byte inside the GW transport.
+        return b"\x00"
+
+    def build_password(self, password: str) -> bytes:
+        # This variant uses a different DP 13 marker. Use the user's PIN
+        # when configured, as in the other GW protocols.
+        frame = super().build_password(password)
+        return frame[:-5] + b"\x01" + frame[-4:]
+
+    def build_level_write(self, schedule: ScentechProSchedule) -> bytes:
+        payload = schedule.header + b"".join(schedule.tasks) + schedule.trailer
+        return self._build_frame([
+            self._build_composite_dp(SM_GW_DP_MULTI_NOZZLE, payload),
+        ])
+
+    def handle_transport_chunk(self, chunk: bytes) -> bytes | None:
+        # A dropped or reordered fragment must never become the source of a
+        # schedule write. Start again at sequence 1 of the next message.
+        if len(chunk) < 2:
+            self._notify_buffer.clear()
+            return None
+        nonce, sequence = chunk[:2]
+        if sequence == 1:
+            self._notify_nonce = nonce
+            self._notify_buffer.clear()
+        if nonce != self._notify_nonce or sequence != len(self._notify_buffer) + 1:
+            self._notify_buffer.clear()
+            return None
+        return super().handle_transport_chunk(chunk)
+
+    def _dispatch_composite(self, dp_id: int, type_tag: int, payload: bytes, result: dict) -> None:
+        if dp_id != SM_GW_DP_MULTI_NOZZLE:
+            super()._dispatch_composite(dp_id, type_tag, payload, result)
+            return
+        result["scentech_schedule"] = (
+            ScentechProSchedule.parse(payload) if type_tag == SM_GW_TYPE_BINARY else None
+        )
+
+    def _parse_dp(self, frame: bytes, idx: int, dp_id: int, result: dict) -> int:
+        if dp_id == SM_GW_DP_MULTI_NOZZLE and frame[idx:idx + 3] != b"\xaf\x00\x16":
+            # A different declared length cannot be this two-task layout,
+            # even if a truncated report happens to contain 22 bytes.
+            result["scentech_schedule"] = None
+            return len(frame)
+        return super()._parse_dp(frame, idx, dp_id, result)
+
+
 class ScentMarketingGwXorProtocol(ScentMarketingGwProtocol):
     """Scent Marketing — GW family with XOR-encrypted JSON payloads.
 
@@ -3982,6 +4077,8 @@ def get_protocol(
     elif device_type == DeviceType.SCENT_MARKETING_AK:
         return ScentMarketingAkProtocol()
     elif device_type == DeviceType.SCENT_MARKETING_GW:
+        if not tuya and (name or "").strip(" \x00").casefold() == "scentech pro":
+            return ScentechProProtocol()
         return ScentMarketingGwProtocol(tuya_dp_mode=tuya)
     elif device_type == DeviceType.SCENT_MARKETING_GW_XOR:
         return ScentMarketingGwXorProtocol(mac=mac, tuya_dp_mode=tuya)

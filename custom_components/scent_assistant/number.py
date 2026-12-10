@@ -29,6 +29,8 @@ async def async_setup_entry(
     """Set up number entities."""
     device: ScentDiffuserDevice = hass.data[DOMAIN][entry.entry_id]
 
+    if device.is_scentech_pro:
+        return
     if device.device_type == DeviceType.SCENTIMENT:
         async_add_entities([ScentimentLevelNumber(device, entry)])
         return

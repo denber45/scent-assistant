@@ -231,6 +231,12 @@ Detected by manufacturer data (IDs `0x460C` / `0xF001`), e.g. Jcloud JC-A311. En
 
 Schedules are written with the `scent_assistant.set_schedule` service (DP 4 tasks + DP 15 customize gear).
 
+**Scentech Pro:** the **Intensity** selector offers **Low** and **Middle**.
+The integration reads the two stored programs, changes their grades and
+verifies both programs by reading them again. Edit days, times and spray
+durations in the Scentech app. If the device requires a PIN, enter the
+same PIN as in Scentech when adding it.
+
 ### Scent Tech / ScentLab (`Scent-…`)
 
 These diffusers hold five independent schedules; each one gets its own set of entities (N = 1–5).

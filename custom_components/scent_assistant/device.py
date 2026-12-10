@@ -52,6 +52,9 @@ from .protocol_ble import (
     ScentMarketingAkProtocol,
     ScentMarketingGwProtocol,
     ScentMarketingGwXorProtocol,
+    SCENTECH_PRO_LEVELS,
+    ScentechProProtocol,
+    ScentechProSchedule,
     AromelyAroMaxProtocol,
     ScentTechProtocol,
     AiDiffuserProtocol,
@@ -66,6 +69,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # How long to wait for a Scent Tech timer table / write acknowledgement.
 SCENT_TECH_REPLY_TIMEOUT = 4.0
+SCENTECH_PRO_REPLY_TIMEOUT = 4.0
+SCENTECH_PRO_DEFAULT_PIN = "8888"
 
 # Disconnect BLE after this many seconds of inactivity
 BLE_IDLE_DISCONNECT_SECONDS = 10
@@ -162,6 +167,8 @@ class ScentDiffuserDevice:
         # cached for the lifetime of the connection.
         self._ble_write_response: bool | None = None
         self._ble_lock = asyncio.Lock()
+        self._ble_write_lock = asyncio.Lock()
+        self._scentech_schedule_reply: asyncio.Future[ScentechProSchedule | None] | None = None
         self._ble_disconnect_task: asyncio.Task | None = None
         self._ble_has_synced_time = False
         # NACK replies by sub-command, stamped with a running count so
@@ -571,6 +578,8 @@ class ScentDiffuserDevice:
 
     def require_schedule_read(self) -> None:
         """Refuse a schedule edit that would overwrite values not yet read."""
+        if self.is_scentech_pro:
+            raise HomeAssistantError(f"{self.name}: edit the schedule in the Scentech app")
         if isinstance(self._protocol, AiDiffuserProtocol) and not self._protocol.schedule_known:
             # A slot write carries the whole record (mode, window, gear,
             # pump, days): built from defaults it would wipe the slot.
@@ -713,7 +722,7 @@ class ScentDiffuserDevice:
                     self._ble_name or self._ble_address,
                     max_attempts=BLE_CONNECT_MAX_ATTEMPTS,
                 )
-                self._ble_connected = True
+                self._ble_connected = not self.is_scentech_pro
                 await self._check_gatt_services()
                 if isinstance(self._protocol, (AromaLinkBleProtocol, AiDiffuserProtocol)):
                     self._protocol.reset_rx()
@@ -923,9 +932,19 @@ class ScentDiffuserDevice:
                         self._ble_last_failure_ts = loop.time()
                         return False
 
-                # Time sync on first connection of this session (skipped for
-                # protocols that don't support it).
-                if not self._ble_has_synced_time:
+                # The Scentech app authenticates, requests state and then
+                # syncs the clock. Some units only send the full DP report
+                # after the initial clock sync.
+                if self.is_scentech_pro:
+                    pin = self._gw_password or SCENTECH_PRO_DEFAULT_PIN
+                    await self._ble_send(self._protocol.build_password(pin))
+                    await asyncio.sleep(0.35)
+                    await self._ble_send(self._protocol.build_query())
+                    await asyncio.sleep(0.25)
+                    await self._ble_send(self._protocol.build_time_sync())
+                    await asyncio.sleep(0.5)
+                    self._ble_has_synced_time = True
+                elif not self._ble_has_synced_time:
                     time_sync = self._protocol.build_time_sync()
                     if time_sync:
                         await self._ble_send(time_sync)
@@ -945,12 +964,13 @@ class ScentDiffuserDevice:
                 # which mode the device is in.
                 if self._gw_password and isinstance(
                     self._protocol, ScentMarketingGwProtocol
-                ):
+                ) and not self.is_scentech_pro:
                     try:
                         await self._ble_send(self._protocol.build_password(self._gw_password))
                     except Exception as err:
                         _LOGGER.debug("Scent Marketing GW: password send failed: %s", err)
 
+                self._ble_connected = True
                 self._schedule_disconnect()
                 return True
 
@@ -1163,14 +1183,22 @@ class ScentDiffuserDevice:
         leaving a half-broken handle around made V3 firmwares unable
         to be reached by *any* client until a power cycle.
         """
+        async with self._ble_write_lock:
+            return await self._send_ble_frame(data)
+
+    async def _send_ble_frame(self, data: bytes) -> bool:
+        """Send a full frame while the caller holds the write lock."""
         if not self._ble_client or not self._ble_client.is_connected:
             return False
         chunks = self._protocol.wire_chunks(data) if data else []
         if chunks:
-            self._recent_commands.append(data.hex())
+            logged = data.hex()
+            if self.is_scentech_pro and data.startswith(b"\xff\x01\x00\x0d\xaf"):
+                logged = data[:-4].hex() + "********"
+            self._recent_commands.append(logged)
             if len(self._recent_commands) > 10:
                 del self._recent_commands[0]
-            self._log_frame("->", data.hex())
+            self._log_frame("->", logged)
         with_response = self._write_needs_response()
         for chunk in chunks:
             await self._ble_client.write_gatt_char(
@@ -1251,6 +1279,14 @@ class ScentDiffuserDevice:
             self._ble_nacks[updates["nack"]] = self._ble_nack_seq
 
         changed = False
+        reply = self._scentech_schedule_reply
+        if "scentech_schedule" in updates:
+            schedule = updates["scentech_schedule"]
+            if reply is None:
+                self._state.intensity = schedule.level if schedule is not None else None
+                changed = True
+            elif not reply.done():
+                reply.set_result(schedule)
         if "power" in updates:
             self._state.power = updates["power"]
             self._power_revision += 1
@@ -1841,7 +1877,7 @@ class ScentDiffuserDevice:
         return True
 
     async def set_intensity(self, intensity: int) -> bool:
-        """Set Scent Marketing AK spray intensity.
+        """Set the spray intensity for Scentech Pro or Scent Marketing AK.
 
         The AK protocol bundles intensity into schedule frames (no
         dedicated opcode is known), so this stores the value locally and
@@ -1850,6 +1886,8 @@ class ScentDiffuserDevice:
         immediately even when the user doesn't separately touch a Start
         Time / End Time entity.
         """
+        if isinstance(self._protocol, ScentechProProtocol):
+            return await self._set_scentech_level(self._protocol, intensity)
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
         # Clamp to the firmware-accepted range. V2 caps at 10, V3 at 20.
@@ -1866,6 +1904,71 @@ class ScentDiffuserDevice:
         if self._ble_address:
             return await self._write_schedule_to_device(custom_mode=False)
         return True
+
+    @property
+    def is_scentech_pro(self) -> bool:
+        return isinstance(self._protocol, ScentechProProtocol)
+
+    async def _exchange_scentech_schedule(self, frame: bytes) -> ScentechProSchedule | None:
+        """Send a frame and wait for a fresh DP 23 report."""
+        reply = asyncio.get_running_loop().create_future()
+        self._scentech_schedule_reply = reply
+        try:
+            async with asyncio.timeout(SCENTECH_PRO_REPLY_TIMEOUT):
+                if await self._send_ble_frame(frame):
+                    return await reply
+                return None
+        finally:
+            self._scentech_schedule_reply = None
+            reply.cancel()
+
+    async def _set_scentech_level(self, proto: ScentechProProtocol, level: int) -> bool:
+        if level not in SCENTECH_PRO_LEVELS.values():
+            return False
+        async with self._timer_write_lock:
+            if not await self._ble_connect():
+                return False
+            # Keep the link open and other commands out until the entire
+            # read/transition/commit/read sequence completes.
+            async with self._ble_lock, self._ble_write_lock:
+                confirmed_level = None
+                try:
+                    schedule = await self._exchange_scentech_schedule(proto.build_query())
+                    if schedule is None or schedule.level not in SCENTECH_PRO_LEVELS.values():
+                        _LOGGER.warning(
+                            "%s: level write skipped without a complete Low or Middle schedule",
+                            self.name,
+                        )
+                        return False
+                    if schedule.level == level:
+                        confirmed_level = level
+                        return True
+                    transition, committed = schedule.with_level(level)
+                    for expected in (transition, committed):
+                        if await self._exchange_scentech_schedule(
+                            proto.build_level_write(expected)
+                        ) != expected:
+                            _LOGGER.warning("%s: unexpected reply during level write", self.name)
+                            return False
+                    confirmed = await self._exchange_scentech_schedule(proto.build_query())
+                    if confirmed is not None:
+                        confirmed_level = confirmed.level
+                    if confirmed != committed:
+                        _LOGGER.warning("%s: level or schedule not confirmed on read-back", self.name)
+                        return False
+                    return True
+                except (BleakError, TimeoutError, OSError) as err:
+                    _LOGGER.warning(
+                        "%s: level change could not be confirmed: %s",
+                        self.name, str(err) or type(err).__name__,
+                    )
+                    self._ble_last_failure_ts = asyncio.get_running_loop().time()
+                    await self._teardown_ble_client(reason="level-write-failure")
+                    return False
+                finally:
+                    self._state.intensity = confirmed_level
+                    self._notify_state_changed()
+                    self._schedule_disconnect()
 
     async def set_rgb_color(self, r: int, g: int, b: int) -> bool:
         """Set Scentiment RGB LED color."""
@@ -2113,6 +2216,8 @@ class ScentDiffuserDevice:
         enabled: bool | None = None,
     ) -> bool:
         """Set a full schedule on the device."""
+        if self.is_scentech_pro:
+            return False
         if self.schedule_slot_count > 1:
             # The schedule in use: record and, if asked, its enable flag.
             changes: dict = {

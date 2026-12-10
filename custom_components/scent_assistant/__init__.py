@@ -315,6 +315,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             writable = [
                 dev for dev in targets
                 if dev.device_type not in SET_SCHEDULE_UNSUPPORTED
+                and not dev.is_scentech_pro
             ]
             if entity_id is None and len(writable) > 1:
                 _LOGGER.warning(
@@ -323,7 +324,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
 
             for dev in targets:
-                if dev.device_type in SET_SCHEDULE_UNSUPPORTED:
+                if dev.device_type in SET_SCHEDULE_UNSUPPORTED or dev.is_scentech_pro:
                     _LOGGER.warning(
                         "Schedule write skipped on %s: set_schedule not supported on this device",
                         dev.name,

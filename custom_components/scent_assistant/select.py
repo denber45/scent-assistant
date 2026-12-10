@@ -14,6 +14,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import AROMASOUND_MIST_TIMERS, DOMAIN, SCENT_TECH_WEEKDAY_ANY, DeviceType
 from .device import ScentDiffuserDevice
+from .protocol_ble import SCENTECH_PRO_LEVELS
 from .timer_entity import TIMER_SLOTS, ScentTechTimerEntity, timer_slots_for
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,6 +63,8 @@ async def async_setup_entry(
     # safe to register for the whole AK family (V2 simply never exposes it).
     if device.device_type == DeviceType.SCENT_MARKETING_AK:
         entities.append(ScheduleModeSelect(device, entry))
+    if device.is_scentech_pro:
+        entities.append(ScentechProIntensitySelect(device))
     if device.device_type == DeviceType.SCENT_TECH:
         entities.extend(ScentTechTimerDays(device, slot) for slot in TIMER_SLOTS)
     # AI-Diffuser: the app's six "Modes"; Aromely multi-schedule units: the
@@ -82,6 +85,39 @@ async def async_setup_entry(
         )
 
     async_add_entities(entities)
+
+
+class ScentechProIntensitySelect(SelectEntity):
+    """The two levels verified against the Scentech Pro app."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Intensity"
+    _attr_icon = "mdi:spray"
+    _attr_options = list(SCENTECH_PRO_LEVELS)
+
+    def __init__(self, device: ScentDiffuserDevice) -> None:
+        self._device = device
+        self._attr_unique_id = f"{device.unique_id}_intensity"
+        self._attr_device_info = device.device_info
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._device.register_state_callback(self.async_write_ha_state))
+
+    @property
+    def current_option(self) -> str | None:
+        level = self._device.state.intensity
+        return next((name for name, value in SCENTECH_PRO_LEVELS.items() if value == level), None)
+
+    @property
+    def available(self) -> bool:
+        return self._device.available
+
+    async def async_select_option(self, option: str) -> None:
+        if not await self._device.set_intensity(SCENTECH_PRO_LEVELS[option]):
+            raise HomeAssistantError(
+                f"{self._device.name}: could not confirm the requested intensity and schedules"
+            )
 
 
 class ScheduleModeSelect(SelectEntity):
