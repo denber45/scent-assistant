@@ -1,10 +1,12 @@
 """Device traffic and discovery inside a real Home Assistant core."""
 import asyncio
 
+import pytest
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.scent_assistant.const import DOMAIN, DeviceType
 from custom_components.scent_assistant.diagnostics import async_get_config_entry_diagnostics
@@ -52,7 +54,17 @@ async def test_scentech_pro_intensity_through_home_assistant(hass: HomeAssistant
     entry = await setup(hass, make_entry(DeviceType.SCENT_MARKETING_GW, 65, name="Scentech Pro"))
     device = hass.data[DOMAIN][entry.entry_id]
     sent = []
-    answers = iter((MIDDLE_TO_LOW[-1], *LOW_TO_MIDDLE, LOW_TO_MIDDLE[-1]))
+    answers = iter((
+        MIDDLE_TO_LOW[-1],
+        MIDDLE_TO_LOW[-1], *LOW_TO_MIDDLE, LOW_TO_MIDDLE[-1],
+        LOW_TO_MIDDLE[-1], *MIDDLE_TO_LOW, MIDDLE_TO_LOW[-1],
+    ))
+    schedules = ("sensor.scentech_pro_schedule_1", "sensor.scentech_pro_schedule_2")
+    expected_attributes = (
+        {"enabled": True, "days": ["Sat", "Sun"], "start_time": "09:00", "end_time": "22:00"},
+        {"enabled": True, "days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+         "start_time": "08:00", "end_time": "21:00"},
+    )
 
     def feed(frame, nonce):
         for chunk in device._protocol.chunk_for_transport(report(frame), nonce=nonce):
@@ -64,20 +76,58 @@ async def test_scentech_pro_intensity_through_home_assistant(hass: HomeAssistant
     async def send(frame):
         sent.append(frame)
         feed(next(answers), len(sent))
+        if frame in LOW_TO_MIDDLE:
+            assert [hass.states.get(entity).attributes["intensity"] for entity in schedules] == [
+                "Low", "Low",
+            ]
         return True
 
     device._ble_connect = connect
     device._send_ble_frame = send
-    feed(MIDDLE_TO_LOW[-1], nonce=0)
-    await hass.async_block_till_done()
-    entity_id = "select.scentech_pro_intensity"
-    assert hass.states.get(entity_id).state == "Low"
+    assert all(hass.states.get(entity).state == "unavailable" for entity in schedules)
     assert hass.states.get("time.scentech_pro_start_time") is None
     await hass.services.async_call(
-        "select", "select_option", {"entity_id": entity_id, "option": "Middle"}, blocking=True,
+        "button", "press", {"entity_id": "button.scentech_pro_refresh_schedules"}, blocking=True,
     )
-    assert hass.states.get(entity_id).state == "Middle"
-    assert sent == [b"\x00", *LOW_TO_MIDDLE, b"\x00"]
+    assert sent == [b"\x00"]
+
+    entity_id = "select.scentech_pro_intensity"
+
+    def assert_schedules(level):
+        assert hass.states.get(entity_id).state == level
+        for entity, expected in zip(schedules, expected_attributes):
+            state = hass.states.get(entity)
+            assert {key: state.attributes[key] for key in expected} == expected
+            assert state.attributes["intensity"] == level
+            assert state.state == f"{expected['start_time']}–{expected['end_time']}"
+
+    assert_schedules("Low")
+    for level in ("Middle", "Low"):
+        await hass.services.async_call(
+            "select", "select_option", {"entity_id": entity_id, "option": level}, blocking=True,
+        )
+        assert_schedules(level)
+
+    assert sent == [b"\x00", b"\x00", *LOW_TO_MIDDLE, b"\x00",
+                    b"\x00", *MIDDLE_TO_LOW, b"\x00"]
+
+    edited = bytearray(MIDDLE_TO_LOW[-1])
+    edited[11] &= 0x7F
+    feed(edited, nonce=0x40)
+    assert hass.states.get(schedules[0]).state == "Disabled"
+    assert hass.states.get(schedules[0]).attributes["days"] == ["Sat", "Sun"]
+    assert hass.states.get(schedules[1]).state == "08:00–21:00"
+
+    async def failed_read(frame):
+        assert frame == b"\x00"
+        return False
+
+    device._send_ble_frame = failed_read
+    with pytest.raises(HomeAssistantError, match="could not read both schedules"):
+        await hass.services.async_call(
+            "button", "press", {"entity_id": "button.scentech_pro_refresh_schedules"}, blocking=True,
+        )
+    assert all(hass.states.get(entity).state == "unavailable" for entity in schedules)
 
 
 async def test_aroma_link_cycle_runs_on_the_event_loop(hass: HomeAssistant):

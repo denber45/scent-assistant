@@ -16,6 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .capability_entity import add_when_present
 from .const import DOMAIN, SCENTIMENT_CHARGE_STATES, DeviceType
 from .device import ScentDiffuserDevice
+from .protocol_ble import SCENTECH_PRO_LEVEL_NAMES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,6 +27,11 @@ SCENT_MARKETING_TYPES = {
 }
 GW_TYPES = {DeviceType.SCENT_MARKETING_GW, DeviceType.SCENT_MARKETING_GW_XOR}
 RADAR_LEVELS = {1: "min", 2: "low", 3: "med", 4: "high", 5: "max"}
+# DP 23 weekday bits in calendar order (0x41 = weekends, 0x3E = weekdays).
+SCENTECH_PRO_DAYS = (
+    (0x02, "Mon"), (0x04, "Tue"), (0x08, "Wed"), (0x10, "Thu"),
+    (0x20, "Fri"), (0x40, "Sat"), (0x01, "Sun"),
+)
 
 
 async def async_setup_entry(
@@ -47,6 +53,8 @@ async def async_setup_entry(
     if device.device_type in GW_TYPES:
         entities.append(DiffuserBatterySensor(device, entry))
         entities.append(DiffuserOilSensor(device, entry))
+    if device.is_scentech_pro:
+        entities.extend(ScentechProScheduleSensor(device, slot) for slot in (1, 2))
 
     # Aroma-Link reports a liquid level via read-register 0x1E and live
     # work/pause countdowns + battery via 0x0A. All of these sensors stay
@@ -109,6 +117,49 @@ async def async_setup_entry(
         entities.extend(e for e in estimator.entities() if isinstance(e, SensorEntity))
 
     async_add_entities(entities)
+
+
+class ScentechProScheduleSensor(SensorEntity):
+    """Show one of the two device-reported DP 23 schedules."""
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(self, device: ScentDiffuserDevice, slot: int) -> None:
+        self._device = device
+        self._index = slot - 1
+        self._attr_name = f"Schedule {slot}"
+        self._attr_unique_id = f"{device.unique_id}_scentech_schedule_{slot}"
+        self._attr_device_info = device.device_info
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._device.register_state_callback(self.async_write_ha_state))
+
+    @property
+    def available(self) -> bool:
+        return self._device.available and self._device.state.scentech_schedule is not None
+
+    @property
+    def native_value(self) -> str | None:
+        attrs = self.extra_state_attributes
+        if attrs is None:
+            return None
+        return f"{attrs['start_time']}–{attrs['end_time']}" if attrs["enabled"] else "Disabled"
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        schedule = self._device.state.scentech_schedule
+        if schedule is None:
+            return None
+        flags, start_h, start_m, end_h, end_m, grade = schedule.tasks[self._index]
+        return {
+            "enabled": bool(flags & 0x80),
+            "days": [day for mask, day in SCENTECH_PRO_DAYS if flags & mask],
+            "start_time": f"{start_h:02d}:{start_m:02d}",
+            "end_time": f"{end_h:02d}:{end_m:02d}",
+            "intensity": SCENTECH_PRO_LEVEL_NAMES.get(grade, grade),
+        }
 
 
 class DiffuserStatusSensor(SensorEntity):

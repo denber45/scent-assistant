@@ -1283,7 +1283,7 @@ class ScentDiffuserDevice:
         if "scentech_schedule" in updates:
             schedule = updates["scentech_schedule"]
             if reply is None:
-                self._state.intensity = schedule.level if schedule is not None else None
+                self._apply_scentech_schedule(schedule)
                 changed = True
             elif not reply.done():
                 reply.set_result(schedule)
@@ -1909,6 +1909,13 @@ class ScentDiffuserDevice:
     def is_scentech_pro(self) -> bool:
         return isinstance(self._protocol, ScentechProProtocol)
 
+    def _apply_scentech_schedule(self, schedule: ScentechProSchedule | None) -> None:
+        self._state.scentech_schedule = schedule
+        self._state.intensity = schedule.level if schedule is not None else None
+        if schedule is not None:
+            self._ble_state_read = True
+            self._ble_last_update = datetime.now().astimezone()
+
     async def _exchange_scentech_schedule(self, frame: bytes) -> ScentechProSchedule | None:
         """Send a frame and wait for a fresh DP 23 report."""
         reply = asyncio.get_running_loop().create_future()
@@ -1922,6 +1929,30 @@ class ScentDiffuserDevice:
             self._scentech_schedule_reply = None
             reply.cancel()
 
+    async def read_scentech_schedules(self) -> bool:
+        """Read both schedules on demand, serialized with intensity changes."""
+        proto = self._protocol
+        if not isinstance(proto, ScentechProProtocol):
+            return False
+        async with self._timer_write_lock:
+            if not await self._ble_connect():
+                self._apply_scentech_schedule(None)
+                self._notify_state_changed()
+                return False
+            async with self._ble_lock, self._ble_write_lock:
+                schedule = None
+                try:
+                    schedule = await self._exchange_scentech_schedule(proto.build_query())
+                except (BleakError, TimeoutError, OSError) as err:
+                    _LOGGER.debug("%s: schedule read failed: %s", self.name, err)
+                    self._ble_last_failure_ts = asyncio.get_running_loop().time()
+                    await self._teardown_ble_client(reason="schedule-read-failure")
+                finally:
+                    self._apply_scentech_schedule(schedule)
+                    self._notify_state_changed()
+                    self._schedule_disconnect()
+                return schedule is not None
+
     async def _set_scentech_level(self, proto: ScentechProProtocol, level: int) -> bool:
         if level not in SCENTECH_PRO_LEVELS.values():
             return False
@@ -1931,17 +1962,18 @@ class ScentDiffuserDevice:
             # Keep the link open and other commands out until the entire
             # read/transition/commit/read sequence completes.
             async with self._ble_lock, self._ble_write_lock:
-                confirmed_level = None
+                confirmed = None
                 try:
                     schedule = await self._exchange_scentech_schedule(proto.build_query())
                     if schedule is None or schedule.level not in SCENTECH_PRO_LEVELS.values():
+                        confirmed = schedule
                         _LOGGER.warning(
                             "%s: level write skipped without a complete Low or Middle schedule",
                             self.name,
                         )
                         return False
                     if schedule.level == level:
-                        confirmed_level = level
+                        confirmed = schedule
                         return True
                     transition, committed = schedule.with_level(level)
                     for expected in (transition, committed):
@@ -1951,8 +1983,6 @@ class ScentDiffuserDevice:
                             _LOGGER.warning("%s: unexpected reply during level write", self.name)
                             return False
                     confirmed = await self._exchange_scentech_schedule(proto.build_query())
-                    if confirmed is not None:
-                        confirmed_level = confirmed.level
                     if confirmed != committed:
                         _LOGGER.warning("%s: level or schedule not confirmed on read-back", self.name)
                         return False
@@ -1966,7 +1996,7 @@ class ScentDiffuserDevice:
                     await self._teardown_ble_client(reason="level-write-failure")
                     return False
                 finally:
-                    self._state.intensity = confirmed_level
+                    self._apply_scentech_schedule(confirmed)
                     self._notify_state_changed()
                     self._schedule_disconnect()
 
@@ -3051,6 +3081,14 @@ class ScentDiffuserDevice:
 
     async def refresh_state(self, *, timed: bool = False) -> None:
         """Refresh device state."""
+        if self.is_scentech_pro:
+            if (
+                not await self.read_scentech_schedules()
+                and self._ble_connected
+                and not self._ble_state_read
+            ):
+                self._silent_state_reads += 1
+            return
         if self._ble_address:
             started = asyncio.get_event_loop().time()
             last_full = self._ble_full_refresh_ts

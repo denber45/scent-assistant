@@ -128,6 +128,10 @@ class ScentechProDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.device.set_intensity(2))
         self.assertEqual(self.sent(), [b"\x00", *LOW_TO_MIDDLE, b"\x00"])
         self.assertEqual(self.device.state.intensity, 1)
+        self.assertEqual(
+            self.device.state.scentech_schedule,
+            self.device._protocol.parse_frame(report(MIDDLE_TO_LOW[-1]))["scentech_schedule"],
+        )
 
     async def test_generic_schedule_service_cannot_replace_dp23(self):
         self.mock_device([])

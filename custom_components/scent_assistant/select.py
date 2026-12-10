@@ -14,7 +14,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import AROMASOUND_MIST_TIMERS, DOMAIN, SCENT_TECH_WEEKDAY_ANY, DeviceType
 from .device import ScentDiffuserDevice
-from .protocol_ble import SCENTECH_PRO_LEVELS
+from .protocol_ble import SCENTECH_PRO_LEVEL_NAMES, SCENTECH_PRO_LEVELS
 from .timer_entity import TIMER_SLOTS, ScentTechTimerEntity, timer_slots_for
 
 _LOGGER = logging.getLogger(__name__)
@@ -106,8 +106,7 @@ class ScentechProIntensitySelect(SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        level = self._device.state.intensity
-        return next((name for name, value in SCENTECH_PRO_LEVELS.items() if value == level), None)
+        return SCENTECH_PRO_LEVEL_NAMES.get(self._device.state.intensity)
 
     @property
     def available(self) -> bool:

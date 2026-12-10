@@ -233,9 +233,12 @@ Schedules are written with the `scent_assistant.set_schedule` service (DP 4 task
 
 **Scentech Pro:** the **Intensity** selector offers **Low** and **Middle**.
 The integration reads the two stored programs, changes their grades and
-verifies both programs by reading them again. Edit days, times and spray
-durations in the Scentech app. If the device requires a PIN, enter the
-same PIN as in Scentech when adding it.
+verifies both programs by reading them again. The read-only **Schedule 1**
+and **Schedule 2** sensors show the time window, with enabled state, weekdays,
+times and intensity in their attributes. Use **Refresh schedules** to request a
+fresh reading after changes in the Scentech app. Edit days, times and spray
+durations in the app. If the device requires a PIN, enter the same PIN as in
+Scentech when adding it.
 
 ### Scent Tech / ScentLab (`Scent-…`)
 

@@ -196,6 +196,8 @@ class DiffuserState:
     # V3 firmware accepts 0-20; we clamp on send and let the AK protocol
     # use this value as the LL field when (re)building schedule frames.
     intensity: int | None = None
+    # Scentech Pro: both tasks from the last DP 23 read.
+    scentech_schedule: ScentechProSchedule | None = None
     # Day-of-week mask for the active schedule slot. Bit layout matches
     # the AK schedule frame: bit 0 = Sun, bit 1 = Mon, ..., bit 6 = Sat.
     # Read back from the device on connect (V2: 8301-8305, V3: C5/4A);
@@ -2703,6 +2705,7 @@ class ScentMarketingGwProtocol(BleProtocol):
 
 
 SCENTECH_PRO_LEVELS = {"Low": 1, "Middle": 2}
+SCENTECH_PRO_LEVEL_NAMES = {level: name for name, level in SCENTECH_PRO_LEVELS.items()}
 
 
 @dataclass(frozen=True)

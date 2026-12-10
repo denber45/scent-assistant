@@ -35,7 +35,7 @@ async def async_setup_entry(
         entities.append(ResetOilButton(device, entry))
     # Scent Tech is not polled (every connect beeps), so schedules changed
     # in the official app only show up after a manual read.
-    if device.device_type == DeviceType.SCENT_TECH:
+    if device.device_type == DeviceType.SCENT_TECH or device.is_scentech_pro:
         entities.append(RefreshSchedulesButton(device, entry))
     # AI-Diffuser polls status and oil only; Refresh re-reads everything.
     if device.device_type == DeviceType.AI_DIFFUSER:
@@ -134,7 +134,7 @@ class TimeSyncButton(ButtonEntity):
 
 
 class RefreshSchedulesButton(ButtonEntity):
-    """Re-read the timer table from a Scent Tech device."""
+    """Re-read the device's schedules."""
 
     _attr_has_entity_name = True
     _attr_name = "Refresh schedules"
@@ -152,7 +152,11 @@ class RefreshSchedulesButton(ButtonEntity):
         return self._device.connection_mode == "ble"
 
     async def async_press(self) -> None:
-        await self._device.refresh_state()
+        if self._device.is_scentech_pro:
+            if not await self._device.read_scentech_schedules():
+                raise HomeAssistantError(f"{self._device.name}: could not read both schedules")
+        else:
+            await self._device.refresh_state()
 
 
 class SprayNowButton(ButtonEntity):
